@@ -1,6 +1,6 @@
 # CDi3DS
 
-Probably has bugs.
+Probably has bugs. Now you can play these two masterpieces in glasses-free 3D. I made this as a joke personal project, so idk if it plays through the whole game.
 
 CDi3DS is a small Philips CD-i emulator for the Nintendo 3DS, made for two games from 1993: *Link: The Faces of Evil* and *Zelda: The Wand of Gamelon*. It shows them in stereo 3D and gives them controls that do what you expect.
 
