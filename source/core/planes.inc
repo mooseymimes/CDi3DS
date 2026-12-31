@@ -1,0 +1,57 @@
+// The two planes as pictures for the graphics chip: each a page of 512 x 256 dots with the colours as they are to be shown (brightness and black level already in them) and how much of what lies behind is covered. The chip puts them on top of each other.
+#define TEXEL(r, g, b, a) ((u32)(r)<<24|(u32)(g)<<16|(u32)(b)<<8|(a))
+static u32* plTo[2]; static u8 plOcc[30][48]; // where the page goes; what is covered in the plane in front, by tiles of 8 x 8
+static struct { u8 y0, y1, por; } plPart[8]; static int plParts; static u32 plBack; static int plFront; // parts of the picture with their order of the planes; the colour behind everything
+static u32 plClut[2][256], plStamp[2]; static u8 plLevel[64][64]; static bool plReady; static u32 plSlow; // the table of colours, ready to be written; level[brightness][value>>2]
+static const u8 plM[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
+static s16 dyRV[256], dyGU[256], dyGV[256], dyBU[256]; static u8 dyLight[2][768]; static int dyLightW[2] = { -1, -1 }; // the coloured photographs: what a value of -256 to 511 looks like at that brightness
+static u32 dyIs[2][2][CDI_H]; int plPage; // which line stands in the page already, for each of the pages that take turns (plPage); 0: not known
+static u16 runLen[2][2][CDI_H]; static u8 occIs[2][CDI_H][6]; static u32 useIs[2][2][CDI_H], plUsed; static u32 plSeed[2]; static bool plNew; // of these lines: how many bytes they are made of, what they cover, which colours they use (32 groups); anything new in the page at all?
+static inline u32 ror_(u32 v, int n) { return v>>n|v<<(32-n); }
+static u32 plGrp[2][32]; // the colours of each group as one number. The game lets a colour flicker all the time and changes the table within the picture, but a line is only new if the colours in it are
+#ifdef COUNT68
+static u32 lineN[2][2]; // [plane][drawn, same]
+#define LINESAME(c, k) lineN[c][k]++;
+#else
+#define LINESAME(c, k)
+#endif
+static inline u32 usedHash(int c, u32 used) { u32 h = 0; for (; used; used &= used-1) { const int i = __builtin_ctz(used); h = (ror_(h, 13)^plGrp[c][i])*0x85EBCA6Bu; } return h; }
+static inline u32 lineHash(const u8* p, u32 n, u32 h) { u32 k = ~h, q, r; for (; n >= 8; n -= 8, p += 8) { memcpy(&q, p, 4); memcpy(&r, p+4, 4); h = (q^ror_(h, 13))*0x9E3779B1u; k = (r^ror_(k, 11))*0x85EBCA6Bu; } while (n--) h = (*p++^ror_(h, 13))*0x9E3779B1u; h ^= ror_(k, 16)*0xC2B2AE35u; h ^= h>>15; h *= 0x9E3779B1u; h ^= h>>13; return h|1; } // every bit has to reach all the others: with a plain sum an outline that moved by a dot was missed
+static void planesInit(void) { for (int w = 0; w < 64; w++) for (int v = 0; v < 64; v++) { const int q = (((v*4-16)*w>>6)*298+128)>>8; plLevel[w][v] = q < 0 ? 0 : q > 255 ? 255 : q; } for (int i = 0; i < 256; i++) { dyRV[i] = 351*(i-128)>>8; dyGU[i] = 86*(i-128)>>8; dyGV[i] = 179*(i-128)>>8; dyBU[i] = 444*(i-128)>>8; } plReady = true; plStamp[0] = plStamp[1] = ~0u; memset(dyIs, 0, sizeof dyIs); }
+static u32 coverOf(int c, bool nomix, int front) { return c == front && !nomix ? 0 : 255; } // the plane in front only adds its light, if both are mixed
+static void tableMake(int c, int mode) { // colours, brightness or transparency have changed
+	const u32 care = ~vid.mask[c]&0xFCFCFC, key = vid.key[c]&care; const int tc = vid.tcr>>(c*8)&15; const u8* const L = plLevel[vid.wf[c]&63]; const u32 cov = coverOf(c, vid.tcr&0x800000, vid.por ? 1 : 0); u32 g = 0; const int sh = mode == 1 && !c ? 3 : 2, n = c ? 128 : mode == 1 ? 256 : 128, base = c ? 128 : mode == 4 && vid.icm&0x400000 ? 128 : 0;
+	for (int i = 0; i < n; i++) { const u32 q = vid.clut[(base+i)&255]; const bool k = (q&care) == key; const u32 v = gone(tc, k, false, false) ? 0 : TEXEL(L[q>>18&63], L[q>>10&63], L[q>>2&63], cov); plClut[c][i] = v; g = (v^ror_(g, 13))*0x9E3779B1u; if ((i+1)&((1<<sh)-1)) continue; plGrp[c][i>>sh] = g^g>>15; g = 0; } plSeed[c] = (mode*8+(vid.por ? 4 : 0)+c)*0x9E3779B1u; }
+static inline void eight(u32* d, u32 a, u32 b, u32 c, u32 e) { d[0] = a; d[1] = b; d[4] = c; d[5] = e; }
+static void lineSlow(int c, int y, u32* d) { // everything that is seldom: parts of a line with their own brightness or transparency, mosaics, other kinds of picture
+	static u32 col[CDI_W]; static u8 clear[CDI_W], f[2][CDI_W], w[2][CDI_W]; plSlow++; planeLine(c, col, clear); regions(f, w); const int tc = vid.tcr>>(c*8)&15; const u32 cov = coverOf(c, vid.tcr&0x800000, vid.por ? 1 : 0); const bool dy = modeOf(c) == 5; (void)y;
+	for (int x = 0; x < CDI_W; x += 8, d += 64) for (int i = 0; i < 8; i++) { const u32 q = col[x+i]; const u8* L = plLevel[w[c][x+i]&63]; d[plM[i]] = gone(tc, clear[x+i] && !dy, f[0][x+i], f[1][x+i]) ? 0 : TEXEL(L[q>>18&63], L[q>>10&63], L[q>>2&63], cov); } }
+static void lineDyuv(int c, int y, u32* d) { // a line that is the same as the last time in this page stays as it is: in the startup film most of them do
+	static u8 whole[CDI_W]; const u8* p = area[c ? 4 : 0]; const u32 a = vid.vsr[c]&0x7FFFF; if (a+CDI_W > 0x80000) { for (int i = 0; i < CDI_W; i++) whole[i] = p[(a+i)&0x7FFFF]; p = whole; } else p += a;
+	const int w = vid.wf[c]&63; const u32 cov = coverOf(c, vid.tcr&0x800000, vid.por ? 1 : 0); const bool off = gone(vid.tcr>>(c*8)&15, false, false, false); u32 h = (vid.start[c]^(u32)w<<24^cov<<16^(u32)off<<30)*0x9E3779B1u; if (!off) for (int i = 0; i < CDI_W; i += 4) { u32 q; memcpy(&q, p+i, 4); h = (h^q)*0x9E3779B1u; h ^= h>>15; } h |= 1; u32* const is = &dyIs[plPage][c][y]; if (*is == h) return; *is = h; plNew = true;
+	if (off) { for (int x = 0; x < CDI_W; x += 8, d += 64) eight(d, 0, 0, 0, 0), eight(d+16, 0, 0, 0, 0); return; }
+	if (dyLightW[c] != w) { dyLightW[c] = w; for (int i = 0; i < 768; i++) { int q = i-256; q = q < 0 ? 0 : q > 255 ? 255 : q; q = (((q-16)*w>>6)*298+128)>>8; dyLight[c][i] = q < 0 ? 0 : q > 255 ? 255 : q; } }
+	const u8* const L = dyLight[c]+256; u32 Y = vid.start[c]>>16&255, u = vid.start[c]>>8&255, v = vid.start[c]&255;
+	#define TWO_(o) { const u32 q = p[0], r = p[1]; p += 2; const u32 y0 = (Y+dyuvStep[q&15])&255; Y = (y0+dyuvStep[r&15])&255; u = (u+dyuvStep[q>>4])&255; v = (v+dyuvStep[r>>4])&255; const u8 *const R = L+dyRV[v], *const G = L-dyGU[u]-dyGV[v], *const B = L+dyBU[u]; d[o] = TEXEL(R[y0], G[y0], B[y0], cov); d[o+1] = TEXEL(R[Y], G[Y], B[Y], cov); }
+	for (int x = 0; x < CDI_W; x += 8, d += 64) { TWO_(0) TWO_(4) TWO_(16) TWO_(20) } }
+static void lineBytes(const u32* t, const u8* p, u32 a, u32 and, u32* d, u8* occ) { // a dot for each byte
+	if ((a&0x7FFFF)+CDI_W > 0x80000) return; p += a&0x7FFFF; const int sh = and == 255 ? 3 : 2; u32 used = 0;
+	for (int x = 0; x < CDI_W; x += 8, d += 64, p += 8) { u32 q, r, s, z; memcpy(&q, p, 4); memcpy(&r, p+4, 4); if (q == r && q == ror_(q, 8)) { r = q&and; q = t[r]; d[0] = d[1] = d[4] = d[5] = q; d[16] = d[17] = d[20] = d[21] = q; used |= 1u<<(r>>sh); if (occ) occ[x>>3] |= q&255; continue; } // eight of the same: most of the plane with the figures is empty
+		#define DOT_(v, i, o) { const u32 b_ = p[i]&and; v = t[b_]; d[o] = v; used |= 1u<<(b_>>sh); }
+		DOT_(q, 0, 0) DOT_(r, 1, 1) DOT_(s, 2, 4) DOT_(z, 3, 5) u32 o = q|r|s|z; DOT_(q, 4, 16) DOT_(r, 5, 17) DOT_(s, 6, 20) DOT_(z, 7, 21) if (occ) occ[x>>3] |= (o|q|r|s|z)&255; }
+	plUsed = used; }
+static u32 lineRuns(const u32* t, const u8* p, u32 a, u32* d, u8* occ) { // runs of the same colour
+	int x = 0; u32 used = 0; while (x < CDI_W) { const u32 b = p[a++&0x7FFFF]; const u32 q = t[b&127]; used |= 1u<<((b&127)>>2); if (!(b&128)) { d[(x>>3)*64+plM[x&7]] = q; if (occ) occ[x>>3] |= q&255; x++; continue; } int n = p[a++&0x7FFFF]; if (!n || n > CDI_W-x) n = CDI_W-x; if (occ && q&255) for (int k = x>>3; k <= (x+n-1)>>3; k++) occ[k] = 255;
+		while (n && x&7) { d[(x>>3)*64+plM[x&7]] = q; x++; n--; } u32* e = d+(x>>3)*64; for (; n >= 8; n -= 8, x += 8, e += 64) { e[0] = e[1] = e[4] = e[5] = q; e[16] = e[17] = e[20] = e[21] = q; } while (n) { d[(x>>3)*64+plM[x&7]] = q; x++; n--; } } plUsed = used; return a; }
+static void planesLine(int y) { // instead of shownLine
+	if (!y) { plNew = false; if (!plReady) planesInit(); plParts = 0; memset(plOcc, 0, sizeof plOcc); plBack = backTone[vid.back]; plFront = vid.por ? 1 : 0; }
+	const int por = vid.por ? 1 : 0; if (!plParts || (plPart[plParts-1].por != por && plParts < 8)) plPart[plParts++] = (typeof(plPart[0])){ y, y, por }; plPart[plParts-1].y1 = y+1; const bool parts = vid.region[0]>>20&15 || (vid.icm&0x80000 && vid.region[4]>>20&15); u8* const occ = plOcc[y>>3];
+	for (int c = 0; c < 2; c++) { u32* const d = plTo[c]+(y>>3)*512*8+plM[y&7]*2; const int mode = modeOf(c), ft = vid.ddr[c]>>8&3; u32* const is = &dyIs[plPage][c][y]; const u32 old = *is; if (mode != 5) *is = 0; u8* const o = c == por ? occ : NULL; if (!mode || !vid.vsr[c]) { plNew = true; for (int x = 0; x < CDI_W/8; x++) { u32* e = d+x*64; const bool k = (vid.clut[0]&~vid.mask[c]&0xFCFCFC) == (vid.key[c]&~vid.mask[c]&0xFCFCFC); const u8* L = plLevel[vid.wf[c]&63]; const u32 q = gone(vid.tcr>>(c*8)&15, k, false, false) ? 0 : TEXEL(L[vid.clut[0]>>18&63], L[vid.clut[0]>>10&63], L[vid.clut[0]>>2&63], coverOf(c, vid.tcr&0x800000, por)); e[0] = e[1] = e[4] = e[5] = e[16] = e[17] = e[20] = e[21] = q; if (o) o[x] |= q&255; } continue; }
+		if (parts || vid.hold[c]&0x800000 || ft == 3 || mode == 11 || (mode == 1 && c)) { plNew = true; lineSlow(c, y, d); if (o) for (int x = 0; x < CDI_W/8; x++) { const u32* e = d+x*64; o[x] |= (e[0]|e[1]|e[4]|e[5]|e[16]|e[17]|e[20]|e[21])&255; } continue; }
+		if (mode == 5) { lineDyuv(c, y, d); vid.vsr[c] = (vid.vsr[c]&0x380000)|((vid.vsr[c]+CDI_W)&0x7FFFF); if (o) memset(o, 255, 48); continue; }
+		const u32 st = vid.stamp+mode*0x1000000u; if (plStamp[c] != st) { plStamp[c] = st; tableMake(c, mode); } u32 a = vid.vsr[c]&0x7FFFF; const u8* p = area[c ? 4 : 0]; const u32 len = ft == 2 ? runLen[plPage][c][y] : CDI_W, seed = plSeed[c]^(ft == 2)<<4;
+		if (old && len && a+len <= 0x80000 && lineHash(p+a, len, seed^usedHash(c, useIs[plPage][c][y])) == old) { LINESAME(c, 1) *is = old; a += len; if (o) { const u8* b = occIs[plPage][y]; for (int k = 0; k < 6; k++, b++) if (*b) for (int i = 0; i < 8; i++) if (*b>>i&1) o[k*8+i] = 255; } } // the same bytes in the same colours as the last time in this page
+		else { LINESAME(c, 0) u8 mine[48]; plNew = true; if (o) memset(mine, 0, 48); const u32 from = a; if (ft == 2) a = lineRuns(plClut[c], p, a, d, o ? mine : NULL); else { lineBytes(plClut[c], p, a, mode == 1 ? 255 : 127, d, o ? mine : NULL); a += CDI_W; }
+			if (o) for (int k = 0; k < 6; k++) { u32 b = 0; for (int i = 0; i < 8; i++) if (mine[k*8+i]) { b |= 1<<i; o[k*8+i] = 255; } occIs[plPage][y][k] = b; } if (a <= 0x80000) { runLen[plPage][c][y] = a-from; useIs[plPage][c][y] = plUsed; *is = lineHash(p+from, a-from, seed^usedHash(c, plUsed)); } } vid.vsr[c] = (vid.vsr[c]&0x380000)|(a&0x7FFFF); }
+	if (vid.curCtl&0x800000) { const int cy = vid.curPos>>12&1023, cx = vid.curPos&1023; if (y >= cy && y < cy+16) { dyIs[plPage][por][y] = 0; plNew = true; u32* const d = plTo[por]+(y>>3)*512*8+plM[y&7]*2; const u32 p = vid.cur[y-cy], q = backTone[vid.curCtl&15]; for (int i = 0; i < 16; i++) if (p>>(15-i)&1) { const int x = vid.curCtl&0x8000 ? (cx+i)>>1 : (cx>>1)+i; if (x < CDI_W) { d[(x>>3)*64+plM[x&7]] = q<<8|255; occ[x>>3] = 255; } } } } }
+static bool planesDark(void) { int lit = 0; for (int c = 0; c < 2; c++) for (int i = 7; i < 512*240 && lit < 3; i += 509) { const u32 v = plTo[c][i]; lit += (v>>24)+(v>>16&255)+(v>>8&255) > 24; } return lit < 3; } // nothing to be seen in either picture

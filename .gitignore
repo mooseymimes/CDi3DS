@@ -1,0 +1,10 @@
+/build/
+*.3dsx
+*.elf
+*.smdh
+# never add your own discs, BIOS files or saves
+*.cdi
+*.bin
+*.rom
+*.cue
+*.sav

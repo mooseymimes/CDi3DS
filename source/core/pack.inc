@@ -1,0 +1,14 @@
+// The player's own disc and BIOS: packed into one file by tools/pack.cjs, or as they are (a .bin with raw sectors, and a .rom). Portable: the PC test reads it the same way. Included after unzip.inc.
+enum { PK_PER = 8, PK_REC = 2332, PK_RAW = 2352, PK_ROM = 0x80000 }; // sectors in a block; what is kept of each; what it was
+static struct { FILE *f, *rom; bool raw; u32 sectors, blocks, romAt, romIs, romSum; u32* list; u8* in; u32 inMax; } pk;
+static bool pkRead(FILE* f, u32 at, void* d, u32 n) { return !fseek(f, at, SEEK_SET) && fread(d, 1, n, f) == n; }
+static FILE* pkFile(const char* path, u32* size) { FILE* f = fopen(path, "rb"); if (!f) return NULL; setvbuf(f, NULL, _IONBF, 0); long n = 0; if (!fseek(f, 0, SEEK_END)) n = ftell(f); *size = n < 0 ? 0 : n; return f; }
+static bool packBlock(u32 b, u8* rec) { // eight sectors, each from its subheader on
+	if (b >= pk.blocks) return false; if (!pk.raw) { const u32 at = pk.list[b], n = pk.list[b+1]-at; return n <= pk.inMax && pkRead(pk.f, at, pk.in, n) && inflate(pk.in, n, rec, PK_PER*PK_REC); }
+	const u32 left = pk.sectors-b*PK_PER, n = left < PK_PER ? left : PK_PER; if (!pkRead(pk.f, b*PK_PER*PK_RAW, pk.in, n*PK_RAW)) return false; for (u32 i = 0; i < n; i++) memcpy(rec+i*PK_REC, pk.in+i*PK_RAW+20, PK_REC); return true; }
+static void packSector(const u8* rec, u32 lba, u8* s) { const u32 a = lba+150; memset(s, 255, 12); s[0] = s[11] = 0; s[12] = toBcd(a/4500); s[13] = toBcd(a/75%60); s[14] = toBcd(a%75); s[15] = 2; memcpy(s+16, rec, 4); memcpy(s+20, rec, PK_REC); }
+static void packClose(void) { if (pk.f) fclose(pk.f); if (pk.rom) fclose(pk.rom); free(pk.list); free(pk.in); memset(&pk, 0, sizeof pk); }
+static bool packList(void) { // the list of blocks, of a packed file; and room for one block as it comes from the card
+	if (pk.raw) { pk.inMax = PK_PER*PK_RAW; return (pk.in = malloc(pk.inMax)) != NULL; } const u32 at = pk.romAt+pk.romIs, n = (pk.blocks+1)*4; if (!(pk.list = malloc(n)) || !pkRead(pk.f, at, pk.list, n)) return false; for (u32 i = 0; i < pk.blocks; i++) { if (pk.list[i+1] < pk.list[i]) return false; const u32 k = pk.list[i+1]-pk.list[i]; if (k > pk.inMax) pk.inMax = k; } if (pk.inMax > 40000) return false; pk.inMax += 4; return (pk.in = malloc(pk.inMax)) != NULL; }
+static bool packRom(u8* to) { bool ok; if (pk.raw) ok = pkRead(pk.rom, 0, to, PK_ROM); else { u8* q = malloc(pk.romIs); ok = q && pkRead(pk.f, pk.romAt, q, pk.romIs) && inflate(q, pk.romIs, to, PK_ROM); free(q); } return ok && (pk.raw || crc32of(to, PK_ROM) == pk.romSum); }
+static bool packHead(FILE* f, u32 size) { u8 h[64]; if (size < 100000 || !pkRead(f, 0, h, 64) || memcmp(h, "CDIPACK1", 8) || LE32(h+12) != PK_PER) return false; pk.sectors = LE32(h+8); pk.blocks = LE32(h+16); pk.romAt = LE32(h+20); pk.romIs = LE32(h+24); pk.romSum = LE32(h+28); return pk.blocks && pk.blocks < 60000 && pk.sectors <= pk.blocks*PK_PER && pk.romIs < size && LE32(h+32) == pk.romAt+pk.romIs; }

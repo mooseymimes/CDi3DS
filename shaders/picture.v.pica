@@ -1,0 +1,24 @@
+; for everything on the top screen: triangles whose corners have a depth of their own, for one eye at a time
+.fvec rowx, rowy          ; x, y, nearness, 1 to the screen: the nearness moves things to the side
+.fvec texx, texy          ; the place in a picture
+.constf cs(0.00392157, 0.0, 1.0, -0.5)
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0.xy
+.alias inpos v0           ; x, y, nearness, -
+.alias incol v1           ; full colour and how bright
+.alias inuv v2
+.proc main
+	mov r0.xyz, inpos.xyzz
+	mov r0.w, cs.zzzz
+	dp4 outpos.x, rowx, r0
+	dp4 outpos.y, rowy, r0
+	mov outpos.zw, cs.wwwz
+	mov r1.xy, inuv.xyyy
+	mov r1.zw, cs.yyyz
+	dp4 outtc0.x, texx, r1
+	dp4 outtc0.y, texy, r1
+	mov outtc0.zw, cs.yyyy    ; not used, but the chip waits for all four parts of every output: without this it stopped at the first drawing
+	mul outclr, cs.xxxx, incol
+	end
+.end

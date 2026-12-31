@@ -1,0 +1,11 @@
+// The helper chip: pointer, volume, disc present or not, 50 or 60 Hz. Four channels of one byte.
+static struct { u8 out[4][8]; int n[4], at[4]; bool irq[4]; u8 in[17]; int got, want; int wait; int x, y, b; bool on, noDisc; int due, dueCh; } hlp;
+static void helperSay(int c, const u8* b, int n, bool irq) { memcpy(hlp.out[c], b, n); hlp.n[c] = n; hlp.at[c] = 0; hlp.irq[c] = irq; irqTell(); }
+static u32 helperRead(int c) { if (hlp.irq[c]) { hlp.irq[c] = false; irqTell(); } if (hlp.at[c] >= hlp.n[c]) return 0xFF; const u32 v = hlp.out[c][hlp.at[c]++]; if (hlp.at[c] == hlp.n[c]) hlp.at[c] = hlp.n[c] = 0; return v; }
+static void helperPointer(void) { const int b = hlp.b; const u8 p[4] = { (hlp.x>>7&7)|(1|(b&1 ? 2 : 0)|(b&2 ? 4 : 0)|(b&4 ? 6 : 0))<<3, hlp.x&127, hlp.y>>7&7, hlp.y&127 }; helperSay(0, p, 4, true); }
+static void helperWrite(int c, u32 v) { static u8 L[45]; if (!L[0]) { double k = 256; for (int i = 0; i < 45; i++, k *= .8912509) L[i] = k > 255 ? 255 : (int)(k+.5); } // one decibel less with each step
+	if (!hlp.got) { hlp.want = c == 0 ? (v >= 0xC0 ? 3 : 1) : c == 2 ? (v >= 0xC0 && v < 0xD0 ? 5 : v == 0xF0 ? 17 : 1) : c == 3 ? (v == 0x80 || v == 0x81 || v == 0xB0 || v == 0xB1 ? 4 : 1) : 1; hlp.dueCh = c; } hlp.in[hlp.got++] = v; if (hlp.got < hlp.want) return; hlp.got = 0; const u8* i = hlp.in;
+	switch (hlp.dueCh) { case 0: if (i[0] >= 0xC0) { hlp.y = (i[0]&63)|(i[1]&15)<<6; hlp.x = (i[1]>>4&7)<<7|(i[2]&127); } break;
+	case 2: TRACED("helper %02X %02X %02X %02X %02X", i[0], i[1], i[2], i[3], i[4]) if (i[0] == 0x82) dsc.mute = true; else if (i[0] == 0x83) dsc.mute = false; else if (i[0] >= 0xC0 && i[0] < 0xD0) for (int k = 0; k < 4; k++) dsc.level[k] = i[4-k] < 45 ? L[i[4-k]] : 0; /* across, straight, across, straight: with the usual 7F 00 7F 00 left stays left */ break;
+	case 3: switch (i[0]) { case 0xB0: hlp.due = 15; break; case 0xF0: { const u8 r[3] = { 0xF0, 0x20, 0x20 }; helperSay(2, r, 3, true); break; } case 0xF3: { const u8 r[2] = { 0xF3, 1 }; helperSay(2, r, 2, true); break; } case 0xF4: { const u8 r[2] = { 0xF4, 0 }; helperSay(2, r, 2, true); break; } case 0xF6: { const u8 r[2] = { 0xF6, 1 }; helperSay(2, r, 2, false); break; } case 0xF7: hlp.on = true; break; } } }
+static void helperTick(void) { if (hlp.due && !--hlp.due) { const u8 r[4] = { 0xB0, 0, hlp.noDisc ? 0 : 2, 0x15 }; helperSay(3, r, 4, true); } }
